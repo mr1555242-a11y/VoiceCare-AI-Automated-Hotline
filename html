@@ -1,0 +1,286 @@
+import os
+import sqlite3
+from datetime import datetime
+from typing import Dict, List
+from fastapi import FastAPI, Form
+from fastapi.responses import HTMLResponse, Response
+from twilio.twiml.voice_response import Gather, VoiceResponse
+import httpx
+
+app = FastAPI(title="VoiceCare AI: Automated Hotline")
+
+DB_PATH = os.getenv("DB_PATH", "voicecare.db")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+CLINIC_NAME = os.getenv("CLINIC_NAME", "VoiceCare Clinic")
+CALL_SESSIONS: Dict[str, List[str]] = {}
+
+
+def init_db() -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS appointments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                call_sid TEXT NOT NULL,
+                caller_request TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS call_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                call_sid TEXT NOT NULL,
+                speaker TEXT NOT NULL,
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+def log_message(call_sid: str, speaker: str, message: str) -> None:
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    history = CALL_SESSIONS.setdefault(call_sid, [])
+    history.append(f"{speaker}: {message}")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO call_logs (call_sid, speaker, message, created_at) VALUES (?, ?, ?, ?)",
+            (call_sid, speaker, message, now),
+        )
+        conn.commit()
+
+
+def save_appointment(call_sid: str, caller_request: str) -> None:
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO appointments (call_sid, caller_request, created_at) VALUES (?, ?, ?)",
+            (call_sid, caller_request, now),
+        )
+        conn.commit()
+
+
+def twiml_response(vr: VoiceResponse) -> Response:
+    return Response(content=str(vr), media_type="application/xml")
+
+
+async def generate_ai_reply(call_sid: str, user_text: str) -> str:
+    log_message(call_sid, "Caller", user_text)
+    lower = user_text.lower()
+
+    if any(k in lower for k in ["appointment", "book", "schedule", "doctor", "অ্যাপয়েন্টমেন্ট", "বুক"]):
+        save_appointment(call_sid, user_text)
+        reply = (
+            "I have noted your appointment request and saved it to our schedule. "
+            "Would you like to ask anything else, or say goodbye to end the call?"
+        )
+        log_message(call_sid, "Assistant", reply)
+        return reply
+
+    if not GEMINI_API_KEY:
+        reply = (
+            f"Thank you for calling {CLINIC_NAME}. We are open 24/7 for triage and scheduling. "
+            "You can ask for an appointment or general support."
+        )
+        log_message(call_sid, "Assistant", reply)
+        return reply
+
+    history = CALL_SESSIONS.get(call_sid, [])[-6:]
+    prompt = (
+        f"You are VoiceCare AI, a polite 24/7 phone receptionist for {CLINIC_NAME}. "
+        "Keep answers under 2 short sentences so they sound natural on a phone call.\n"
+        + "\n".join(history)
+    )
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    )
+    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.post(url, json=payload)
+            res.raise_for_status()
+            data = res.json()
+            reply = (
+                data["candidates"][0]["content"]["parts"][0]["text"]
+                .strip()
+                .replace("*", "")
+            )
+    except Exception:
+        reply = "Sorry, I had a brief connection issue. Could you repeat your question?"
+
+    log_message(call_sid, "Assistant", reply)
+    return reply
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+
+
+@app.post("/voice/incoming")
+async def incoming_call(CallSid: str = Form(default="demo-call")):
+    log_message(CallSid, "System", "Incoming call connected")
+    vr = VoiceResponse()
+    gather = Gather(
+        input="speech",
+        action="/voice/handle-speech",
+        method="POST",
+        speech_timeout="auto",
+        language="en-US",
+    )
+    gather.say(
+        f"Hello, welcome to {CLINIC_NAME}. How can I help you or book an appointment today?",
+        voice="Polly.Joanna",
+    )
+    vr.append(gather)
+    vr.say("We didn't receive any input. Goodbye!", voice="Polly.Joanna")
+    vr.hangup()
+    return twiml_response(vr)
+
+
+@app.post("/voice/handle-speech")
+async def handle_speech(
+    CallSid: str = Form(default="demo-call"),
+    SpeechResult: str = Form(default=""),
+):
+    user_text = SpeechResult.strip()
+    vr = VoiceResponse()
+
+    if not user_text:
+        vr.say("Sorry, I couldn't hear you clearly.", voice="Polly.Joanna")
+        vr.redirect("/voice/incoming", method="POST")
+        return twiml_response(vr)
+
+    if any(word in user_text.lower() for word in ["bye", "goodbye", "hang up", "exit"]):
+        log_message(CallSid, "Caller", user_text)
+        reply = f"Thank you for calling {CLINIC_NAME}. Goodbye!"
+        log_message(CallSid, "Assistant", reply)
+        vr.say(reply, voice="Polly.Joanna")
+        vr.hangup()
+        return twiml_response(vr)
+
+    reply = await generate_ai_reply(CallSid, user_text)
+    gather = Gather(
+        input="speech",
+        action="/voice/handle-speech",
+        method="POST",
+        speech_timeout="auto",
+        language="en-US",
+    )
+    gather.say(reply, voice="Polly.Joanna")
+    vr.append(gather)
+    return twiml_response(vr)
+
+
+@app.post("/api/simulate-call")
+async def simulate_call(payload: dict):
+    call_sid = str(payload.get("call_sid") or "sim-visitor-01")
+    text = str(payload.get("message") or "").strip()
+    if not text:
+        return {"error": "Message is required"}
+    reply = await generate_ai_reply(call_sid, text)
+    return {"call_sid": call_sid, "reply": reply}
+
+
+@app.get("/", response_class=HTMLResponse)
+def live_prototype_dashboard():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        appointments = conn.execute(
+            "SELECT id, call_sid, caller_request, created_at FROM appointments ORDER BY id DESC LIMIT 20"
+        ).fetchall()
+        logs = conn.execute(
+            "SELECT id, call_sid, speaker, message, created_at FROM call_logs ORDER BY id DESC LIMIT 40"
+        ).fetchall()
+
+    appt_rows = "".join(
+        f"<tr><td>#{r['id']}</td><td><code>{r['call_sid']}</code></td><td>{r['caller_request']}</td><td>{r['created_at']}</td></tr>"
+        for r in appointments
+    ) or "<tr><td colspan='4'>এখনও কোনো অ্যাপয়েন্টমেন্ট বুক হয়নি।</td></tr>"
+
+    log_rows = "".join(
+        f"<tr><td><code>{r['call_sid']}</code></td><td><strong>{r['speaker']}</strong></td><td>{r['message']}</td><td>{r['created_at']}</td></tr>"
+        for r in logs
+    ) or "<tr><td colspan='4'>এখনও কোনো কল লগ নেই।</td></tr>"
+
+    return f"""
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{CLINIC_NAME} — Live Prototype</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }}
+    .wrap {{ max-width: 1000px; margin: 0 auto; }}
+    .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 20px; margin-bottom: 20px; }}
+    h1, h2 {{ margin-top: 0; color: #f8fafc; }}
+    .badge {{ display: inline-block; background: #0ea5e9; color: #082f49; font-weight: 700; padding: 4px 10px; border-radius: 999px; font-size: 12px; }}
+    .grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }}
+    input, button {{ padding: 10px 14px; border-radius: 8px; border: 1px solid #475569; font-size: 14px; }}
+    input {{ background: #0f172a; color: #f8fafc; width: 100%; box-sizing: border-box; }}
+    button {{ background: #22c55e; color: #052e16; font-weight: 700; border: none; cursor: pointer; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 14px; }}
+    th, td {{ text-align: left; padding: 10px; border-bottom: 1px solid #334155; vertical-align: top; }}
+    @media (max-width: 720px) {{ .grid {{ grid-template-columns: 1fr; }} }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <span class="badge">LIVE PROTOTYPE</span>
+      <h1>VoiceCare AI: Automated Hotline</h1>
+      <p>Twilio Programmable Voice + AI Receptionist-এর লাইভ ডেমো। ভিজিটররা নিচে সরাসরি সিমুলেট করতে পারবেন অথবা Twilio Webhook (<code>/voice/incoming</code>) দিয়ে আসল ফোন কল টেস্ট করতে পারবেন।</p>
+      <div class="grid">
+        <input id="msg" type="text" placeholder="যেমন: Book an appointment for tomorrow at 10 AM" />
+        <button onclick="sendSim()">লাইভ কল সিমুলেট করুন</button>
+      </div>
+      <p id="replyBox" style="margin-top:12px; color:#38bdf8;"></p>
+    </div>
+
+    <div class="card">
+      <h2>বুক হওয়া অ্যাপয়েন্টমেন্ট (SQLite)</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Call SID</th><th>Request</th><th>Time</th></tr></thead>
+        <tbody>{appt_rows}</tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>লাইভ কল ট্রান্সক্রিপ্ট ও লগ</h2>
+      <table>
+        <thead><tr><th>Call SID</th><th>Speaker</th><th>Message</th><th>Time</th></tr></thead>
+        <tbody>{log_rows}</tbody>
+      </table>
+    </div>
+  </div>
+  <script>
+    async function sendSim() {{
+      const input = document.getElementById("msg");
+      const message = input.value.trim();
+      if (!message) return;
+      const res = await fetch("/api/simulate-call", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ call_sid: "visitor-web-demo", message }})
+      }});
+      const data = await res.json();
+      document.getElementById("replyBox").innerText = "AI Reply: " + (data.reply || data.error);
+      setTimeout(() => location.reload(), 600);
+    }}
+  </script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    init_db()
+    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), reload=False)
